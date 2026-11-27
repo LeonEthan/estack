@@ -5,6 +5,19 @@ description: Monitor a pull request through review and CI. Use when the user ask
 
 # Babysit PR
 
+## Config override
+
+If `${ESTACK_CONFIG:-~/.config/estack/config.md}` exists, read `gating_bots`
+from it. This setting applies to `pr-wait` only (`watch_pull_request` in T3 Code
+does not track gating bots).
+
+- Pass `--gating-bots <value>` to `pr-wait` when configured (including
+  `--gating-bots none`). Multiple gating bots use **OR** semantics (any one
+  reviewing the head satisfies `--until ready`).
+- If `gating_bots` is not configured, check the PR first: use `--until ready`
+  when the PR already has comments, reviews, or checks from Greptile or
+  Macroscope; otherwise use `--until green` (or `--gating-bots none`).
+
 Many repos have AI review bots. They're helpful, even if they are not always
 right.
 
@@ -41,7 +54,7 @@ Wait with `scripts/pr-wait` from this skill's directory (use its absolute
 path).
 
 ```bash
-pr-wait <pr> [--repo owner/name] [--until ready|green|any-change]
+pr-wait <pr> [--repo owner/name] [--until ready|green|any-change] [--gating-bots greptile,macroscope|none]
 ```
 
 It prints one line per real event. It exits 0 when the `--until` condition is

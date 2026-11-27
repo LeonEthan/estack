@@ -1,13 +1,32 @@
 ---
 name: sol-loop
-description: Use when the user says "sol loop".
+description: Use when the user says "sol loop" or "review loop".
 ---
 
 # sol-loop
 
+## Config override
+
+If `${ESTACK_CONFIG:-~/.config/estack/config.md}` exists, read it first. If it
+defines `reviewer`, use that model and effort instead of the default latest GPT
+Sol below:
+
+- Resolve `<provider> / latest <Family> / <effort>` (or `pin: <model-id>`) via
+  `orchestrator_capabilities` in T3 Code, mapping `<effort>` to the model's
+  actual option key (`effort`, `reasoningEffort`, `thought_level`, or
+  `thinking`) and clamping to the closest supported value at or below the
+  target. Outside T3 Code, set effort if supported; otherwise omit `on <effort>`
+  from the PR footer.
+- If `reviewer` is `inherit-parent`, run a single read-only native review
+  subagent on the parent chat model.
+- If the configured reviewer is unavailable, report the blocker and stop — never
+  silently substitute another model.
+- Delegated child tasks do not read this config file; the parent resolves the
+  model and passes it explicitly.
+
 This is a workflow for making your code changes more correct before (or
-sometimes after) filing a pull request. tl;dr - use OpenAI's GPT Sol to review
-your code in a loop.
+sometimes after) filing a pull request. tl;dr - use OpenAI's GPT Sol (or your
+configured `reviewer`) to review your code in a loop.
 
 Make the most minimal possible changes to appease the Sol reviewers. Be careful
 of scope creep and don't be scared to push back.

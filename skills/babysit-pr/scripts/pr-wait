@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """pr-wait: watch one GitHub pull request and print one line per real event.
 
-  pr-wait <pr> [--repo owner/name] [--until green|ready|any-change] [--interval 20]
+  pr-wait <pr> [--repo owner/name] [--until green|ready|any-change] [--interval 20] [--gating-bots greptile,macroscope|none]
 
 <pr> is a PR number or PR URL. Without --repo, the repo comes from the URL or
 from the current checkout. Stdout carries only events, one line each, so a
@@ -11,9 +11,16 @@ Progress and errors that do not end the run go to stderr.
 --until
   green       required checks passed on the current head (every CI check when
               the base branch requires none)
-  ready      green, Greptile or Macroscope reviewed the current head, and no
-              review thread is unresolved (default)
+  ready       green, any configured gating bot reviewed the current head (OR
+              semantics; skipped when --gating-bots none), and no review thread
+              is unresolved (default)
   any-change  stop after the first poll that prints an event
+
+--gating-bots
+  Comma-separated lowercase bot names (each matching ^[a-z0-9][a-z0-9-]{3,}$)
+  required for `--until ready` using OR semantics (any one reviewing the head
+  satisfies the bot gate), or `none` to skip gating bots. Default:
+  greptile,macroscope.
 
 Exit codes
   0  the --until condition is met, or the PR merged
@@ -59,10 +66,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
-GATING_BOTS = ("greptile", "macroscope")
+DEFAULT_GATING_BOTS = ("greptile", "macroscope")
 ADVISORY_BOTS = ("coderabbit",)
 # CI and deploy bots report through checks. Their PR comments are status reports.
 STATUS_BOTS = ("github-actions", "vercel", "netlify", "railway", "cloudflare")
+BOT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{3,}$")
 STATE_DIR = Path.home() / ".local" / "state" / "pr-wait"
 # A state file older than this describes an old session. Start a fresh baseline
 # instead of replaying hours of comments as new events.
@@ -142,10 +150,28 @@ def gh_lines(args: list[str]) -> list[str]:
     return [line for line in gh(args).stdout.splitlines() if line]
 
 
-def bot_name(text: str | None) -> str | None:
+def parse_gating_bots(raw: str) -> tuple[str, ...]:
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "none":
+        return ()
+    bots: list[str] = []
+    for part in cleaned.split(","):
+        name = part.strip()
+        if not name:
+            continue
+        if not BOT_NAME_RE.fullmatch(name):
+            fail(f"invalid --gating-bots entry '{name}': must match ^[a-z0-9][a-z0-9-]{{3,}}$")
+        if any(name in status or status in name for status in STATUS_BOTS):
+            fail(f"invalid --gating-bots entry '{name}': overlaps status bots ({', '.join(STATUS_BOTS)})")
+        if name not in bots:
+            bots.append(name)
+    return tuple(bots)
+
+
+def bot_name(text: str | None, gating_bots: Sequence[str] = DEFAULT_GATING_BOTS) -> str | None:
     """Which review bot a login or check name belongs to, if any."""
     lowered = (text or "").lower()
-    return next((bot for bot in GATING_BOTS + ADVISORY_BOTS if bot in lowered), None)
+    return next((bot for bot in (*gating_bots, *ADVISORY_BOTS) if bot in lowered), None)
 
 
 def who(node: Json) -> tuple[str, bool]:
@@ -246,8 +272,17 @@ def required_checks(repo: str, base: str) -> set[str]:
 
 
 class Watcher:
-    def __init__(self, repo: str, pr: int, until: str, interval: int) -> None:
+    def __init__(
+        self,
+        repo: str,
+        pr: int,
+        until: str,
+        interval: int,
+        gating_bots: tuple[str, ...] = DEFAULT_GATING_BOTS,
+    ) -> None:
         self.repo, self.pr, self.until, self.interval = repo, pr, until, interval
+        self.gating_bots = gating_bots
+        self.all_bots = (*gating_bots, *ADVISORY_BOTS)
         self.owner, self.name = repo.split("/")
         self.path = STATE_DIR / f"{repo.replace('/', '__')}__{pr}.json"
         state = self.load()
@@ -352,7 +387,8 @@ class Watcher:
         if self.required is None:
             self.required = required_checks(self.repo, base)
             gate = ", ".join(sorted(self.required)) or "none set, so every CI check gates"
-            log(f"watching {self.repo}#{self.pr} until {self.until}; required checks: {gate}")
+            bots = ", ".join(self.gating_bots) or "none"
+            log(f"watching {self.repo}#{self.pr} until {self.until}; required checks: {gate}; gating bots: {bots}")
         checks = self.fetch_checks()
         head = pr["headRefOid"]
         short = head[:7]
@@ -364,7 +400,7 @@ class Watcher:
 
         # Required checks. With no required checks configured, every CI check
         # gates except the review bots' own checks.
-        gate = self.required or {name for name in checks if not bot_name(name)}
+        gate = self.required or {name for name in checks if not bot_name(name, self.gating_bots)}
         label = "required check" if self.required else "check"
 
         def bucket(name: str) -> str:
@@ -376,7 +412,7 @@ class Watcher:
                 link = checks[name]["link"]
                 fail_lines.append(f"{label} failed: {name} {link}")
                 self.emit(f"fail:{head}:{name}:{link}", fail_lines[-1])
-        watched = {name: c for name, c in checks.items() if bot_name(name) not in ADVISORY_BOTS}
+        watched = {name: c for name, c in checks.items() if bot_name(name, self.gating_bots) not in ADVISORY_BOTS}
         gate_done = bool(gate) and all(bucket(n) != "pending" for n in gate)
         all_done = gate_done and all(c["bucket"] != "pending" for c in watched.values())
         # Checks appear a few seconds after a push. Two identical polls in a row
@@ -389,7 +425,7 @@ class Watcher:
         # People and bots talking. Edits are never events.
         for comment in comments:
             login, is_bot = who(comment)
-            if login in mine or bot_name(login) or (is_bot and any(b in login for b in STATUS_BOTS)):
+            if login in mine or bot_name(login, self.gating_bots) or (is_bot and any(b in login for b in STATUS_BOTS)):
                 continue
             self.emit(f"c:{comment['id']}", f"comment from {login}: {snippet(comment['body'])} {comment['url']}")
         for review in reviews:
@@ -417,10 +453,10 @@ class Watcher:
         # summary names the head.
         bot_status: dict[str, str] = {}
         reviewed: list[str] = []
-        for bot in GATING_BOTS + ADVISORY_BOTS:
-            own_checks = {name: c for name, c in checks.items() if bot_name(name) == bot}
-            summaries = [c for c in comments if bot_name(who(c)[0]) == bot]
-            own_reviews = [r for r in reviews if bot_name(who(r)[0]) == bot]
+        for bot in self.all_bots:
+            own_checks = {name: c for name, c in checks.items() if bot_name(name, self.gating_bots) == bot}
+            summaries = [c for c in comments if bot_name(who(c)[0], self.gating_bots) == bot]
+            own_reviews = [r for r in reviews if bot_name(who(r)[0], self.gating_bots) == bot]
             on_head = any((r.get("commit") or {}).get("oid") == head for r in own_reviews)
             if own_checks:
                 done = all(c["bucket"] != "pending" for c in own_checks.values())
@@ -435,7 +471,7 @@ class Watcher:
             key = f"bot:{bot}:{head}"
             was_done = key in self.reported
             if done:
-                if bot in GATING_BOTS:
+                if bot in self.gating_bots:
                     reviewed.append(bot)
                 failed = [name for name, c in own_checks.items() if c["bucket"] in FAILED]
                 detail = "; ".join(filter(None, [
@@ -444,7 +480,7 @@ class Watcher:
                 ]))
                 tag = " (advisory, not waited on)" if bot in ADVISORY_BOTS else ""
                 self.emit(key, f"{bot} finished on {short}{': ' + detail if detail else ''}{tag}")
-            if bot in GATING_BOTS:
+            if bot in self.gating_bots:
                 for s in summaries:
                     new, old = digest(s["body"]), self.state["summaries"].get(s["id"])
                     self.state["summaries"][s["id"]] = new
@@ -485,8 +521,8 @@ class Watcher:
             f"required {sum(bucket(n) in ('pass', 'skipping') for n in self.required)}/{len(self.required)} green"
             if self.required
             else "",
-            ", ".join(bot_status[b] for b in GATING_BOTS + ADVISORY_BOTS if b in bot_status)
-            or "no Greptile or Macroscope yet",
+            ", ".join(bot_status[b] for b in self.all_bots if b in bot_status)
+            or (f"no {' or '.join(self.gating_bots)} yet" if self.gating_bots else "no gating bots"),
             f"{len(unresolved)} unresolved threads",
             f"merge state {merge_state}",
         ]
@@ -503,8 +539,10 @@ class Watcher:
             if green and self.until == "green":
                 self.reported.add(checks_key)
                 self.finish(0, [f"green on {short}: {summary}{self.behind(base, base_oid, head)}"])
-            # ready waits for Greptile or Macroscope, never for CodeRabbit.
-            if green and reviewed:
+            # ready waits for any configured gating bot (OR), never for CodeRabbit.
+            # When --gating-bots none, the bot gate is satisfied immediately.
+            bot_gate_met = True if not self.gating_bots else bool(reviewed)
+            if green and bot_gate_met:
                 if unresolved:
                     self.finish(1, [f"blocked by {len(unresolved)} unresolved threads on {short}: {' '.join(unresolved)}"])
                 if merge_state == "BEHIND":
@@ -543,10 +581,16 @@ def main() -> None:
     parser.add_argument("--repo", help="owner/name (default: from the URL or the current checkout)")
     parser.add_argument("--until", choices=("green", "ready", "any-change"), default="ready")
     parser.add_argument("--interval", type=int, default=20, help="seconds between polls (default 20, min 5)")
+    parser.add_argument(
+        "--gating-bots",
+        default=",".join(DEFAULT_GATING_BOTS),
+        help="comma-separated gating review bots (OR semantics) for --until ready, or 'none' (default: greptile,macroscope)",
+    )
     args = parser.parse_args()
+    gating_bots = parse_gating_bots(args.gating_bots)
     repo, pr = parse_target(args.pr, args.repo)
     _lock = lock(repo, pr)
-    Watcher(repo, pr, args.until, max(args.interval, 5)).run()
+    Watcher(repo, pr, args.until, max(args.interval, 5), gating_bots=gating_bots).run()
 
 
 if __name__ == "__main__":

@@ -5,6 +5,25 @@ description: Trigger this if the user says 'council'.
 
 # Council
 
+## Config override
+
+If `${ESTACK_CONFIG:-~/.config/estack/config.md}` exists, read it first. If it
+defines `council`, use its member list (respecting any `(non-blocking)` marker)
+instead of the default 3-provider selection below:
+
+- Resolve each `<provider> / latest <Family> / <effort>` (or `pin: <model-id>`)
+  via `orchestrator_capabilities` in T3 Code, mapping `<effort>` to the model's
+  actual option key (`effort`, `reasoningEffort`, `thought_level`, or
+  `thinking`) and clamping to the closest supported value at or below the
+  target.
+- If a configured member is unavailable, report it instead of substituting.
+- If the configured list spans fewer than 3 distinct providers, run the
+  configured list as-is and disclose the actual count in the PR review section
+  (add `Providers: <N>` under `Rounds:`) rather than presenting it as a
+  3-provider council.
+- Delegated child tasks do not read this config file; the parent resolves each
+  member and passes it explicitly.
+
 Before an audit, address outstanding PR comments, fix known issues, and run
 relevant checks. Give council the updated implementation; do not defer known
 fixes until reviews return. If the user wants to discard the implementation
@@ -14,7 +33,7 @@ Bring in three delegates to help with the user's request, usually for review
 or feedback. Use one strong model from each of three different providers, at
 high reasoning effort. If the user's instructions name council members, use
 those. Otherwise pick the latest flagship model from each provider, for
-example Claude Opus, GPT Sol, and Gemini Pro.
+example Claude Opus, GPT Sol, and Gemini Neon.
 
 In T3 Code, use `orchestrator_capabilities` to resolve the models, then
 `delegate_task` to start one delegate per model in parallel. Elsewhere, use
@@ -47,7 +66,7 @@ Rounds: 2
 | --- | --- | --- |
 | Claude Opus | 7/10 | 9/10 |
 | GPT Sol | 8/10 | 10/10 |
-| Gemini Pro | 7/10 | 9/10 |
+| Gemini Neon | 7/10 | 9/10 |
 ```
 
 If a delegate gives no score, write `no score`. Do not invent one.

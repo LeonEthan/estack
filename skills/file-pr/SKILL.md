@@ -1,6 +1,6 @@
 ---
 name: file-pr
-description: File a concise pull request. Use when the user asks to file, open, or create a PR.
+description: File a concise pull request. Use when the user asks to file, open, or create a PR, or when called by full-send or takeover.
 ---
 
 # File PR
