@@ -8,15 +8,21 @@ description: Monitor a pull request through review and CI. Use when the user ask
 ## Config override
 
 If `${ESTACK_CONFIG:-~/.config/estack/config.md}` exists, read `gating_bots`
-from it. This setting applies to `pr-wait` only (`watch_pull_request` in T3 Code
-does not track gating bots).
+from it. Keep the merge gate identical across harnesses while using only one
+watcher per PR (never run both `watch_pull_request` and `pr-wait`):
 
-- Pass `--gating-bots <value>` to `pr-wait` when configured (including
-  `--gating-bots none`). Multiple gating bots use **OR** semantics (any one
-  reviewing the head satisfies `--until ready`).
-- If `gating_bots` is not configured, check the PR first: use `--until ready`
-  when the PR already has comments, reviews, or checks from Greptile or
-  Macroscope; otherwise use `--until green` (or `--gating-bots none`).
+- **Outside T3 Code (`pr-wait`)**: `scripts/pr-wait` automatically loads
+  `gating_bots` from `${ESTACK_CONFIG:-~/.config/estack/config.md}` when
+  `--gating-bots` is omitted (explicit `--gating-bots` overrides config).
+  Multiple bots use **OR** semantics (any one reviewing the head satisfies
+  `--until ready`). If `gating_bots` is not configured, check the PR first: use
+  `--until ready` when Greptile or Macroscope is active on the PR; otherwise
+  use `--until green` (or `--gating-bots none`).
+- **In T3 Code (`watch_pull_request`)**: `watch_pull_request` handles wake-ups
+  but does not track `BEHIND` or `gating_bots`. On every wake and before
+  calling the PR ready or merging, explicitly verify `mergeStateStatus`
+  (`BEHIND`/`DIRTY`), unresolved threads, and any configured `gating_bots` on
+  the current head.
 
 Many repos have AI review bots. They're helpful, even if they are not always
 right.

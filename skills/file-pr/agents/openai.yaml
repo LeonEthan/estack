@@ -1,0 +1,4 @@
+interface:
+  display_name: "File PR"
+  short_description: "Open a concise problem-first pull request"
+  default_prompt: "Use $file-pr to review the diff and file a concise PR."

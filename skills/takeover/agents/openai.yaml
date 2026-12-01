@@ -1,0 +1,4 @@
+interface:
+  display_name: "Takeover"
+  short_description: "Finish an existing PR, branch, or handoff while keeping credit"
+  default_prompt: "Use $takeover to inspect and finish this PR/branch while preserving contributor credit."

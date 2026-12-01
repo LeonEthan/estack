@@ -1,0 +1,4 @@
+interface:
+  display_name: "Council"
+  short_description: "Get multi-provider model reviews in parallel until consensus"
+  default_prompt: "Use $council to review these changes across my configured models and loop until they agree."

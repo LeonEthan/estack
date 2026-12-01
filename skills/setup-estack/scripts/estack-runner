@@ -1,0 +1,956 @@
+#!/usr/bin/env python3
+"""estack-runner: capability detector, config validator, and read-only CLI review runner."""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import dataclasses
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Optional, Sequence
+
+EFFORT_ORDER = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+BACKEND_EFFORTS: dict[str, tuple[str, ...]] = {
+    "codex": ("low", "medium", "high", "xhigh"),
+    "claude": ("low", "medium", "high", "xhigh", "max"),
+    "pi": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "opencode": ("minimal", "low", "medium", "high", "max"),
+    "t3": EFFORT_ORDER,
+    "native": EFFORT_ORDER,
+}
+VALID_BACKENDS = ("auto", "t3", "codex", "claude", "pi", "opencode", "native")
+CLAUDE_ALIASES = ("opus", "sonnet", "haiku", "fable")
+STATUS_BOTS = ("github-actions", "vercel", "netlify", "railway", "cloudflare")
+BOT_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{3,}$")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+VERDICT_RE = re.compile(r"^\s*VERDICT:\s*(APPROVE|CHANGES)\b", re.IGNORECASE | re.MULTILINE)
+SCORE_RE = re.compile(r"\b(10|[0-9](?:\.[0-9]+)?)\s*/\s*10\b")
+
+
+@dataclasses.dataclass(frozen=True)
+class MemberSpec:
+    raw: str
+    backend: str = "auto"
+    provider: str = ""
+    model_kind: str = ""
+    model_value: str = ""
+    effort: str = "high"
+    non_blocking: bool = False
+
+    @property
+    def inherit_parent(self) -> bool:
+        return self.model_kind == "inherit-parent"
+
+
+@dataclasses.dataclass
+class ResolvedMember:
+    spec: MemberSpec
+    resolved: bool
+    backend: str
+    provider: str
+    model: str
+    effort: str
+    non_blocking: bool = False
+    note: str = ""
+    error: str = ""
+
+    @classmethod
+    def ok(cls, spec: MemberSpec, backend: str, provider: str, model: str, effort: str, note: str = "") -> ResolvedMember:
+        return cls(spec, True, backend, provider, model, effort, spec.non_blocking, note=note)
+
+    @classmethod
+    def fail(cls, spec: MemberSpec, backend: str, effort: str, error: str) -> ResolvedMember:
+        return cls(spec, False, backend, spec.provider, "", effort, spec.non_blocking, error=error)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "raw": self.spec.raw,
+            "resolved": self.resolved,
+            "backend": self.backend,
+            "provider": self.provider,
+            "model": self.model,
+            "effort": self.effort,
+            "non_blocking": self.non_blocking,
+            "note": self.note,
+            "error": self.error,
+        }
+
+
+def default_config_path() -> Path:
+    env_path = os.environ.get("ESTACK_CONFIG", "").strip()
+    return Path(env_path).expanduser() if env_path else Path.home() / ".config" / "estack" / "config.md"
+
+
+def clamp_effort(target: str, backend: str) -> str:
+    cleaned = target.strip().lower()
+    if cleaned not in EFFORT_ORDER:
+        raise ValueError(f"unsupported effort '{target}'; expected one of {', '.join(EFFORT_ORDER)}")
+    supported = BACKEND_EFFORTS.get(backend, EFFORT_ORDER)
+    if cleaned in supported:
+        return cleaned
+    idx = EFFORT_ORDER.index(cleaned)
+    below = [e for e in supported if EFFORT_ORDER.index(e) <= idx]
+    return below[-1] if below else supported[0]
+
+
+def parse_member_spec(raw: str, *, allow_inherit: bool = False) -> MemberSpec:
+    text = raw.strip()
+    if not text:
+        raise ValueError("empty member specification")
+
+    non_blocking = False
+    nb_match = re.search(r"\s*\(non-blocking\)\s*$", text, re.IGNORECASE)
+    if nb_match:
+        non_blocking = True
+        text = text[: nb_match.start()].strip()
+
+    if text.lower() == "inherit-parent":
+        if not allow_inherit:
+            raise ValueError("'inherit-parent' is only valid for reviewer")
+        return MemberSpec(raw.strip(), "native", "native", "inherit-parent", "inherit-parent", "high", non_blocking)
+
+    backend = "auto"
+    prefix_match = re.match(r"^([a-z0-9_-]+):\s+(.+)$", text, re.IGNORECASE)
+    if prefix_match and "/" in prefix_match.group(2):
+        candidate = prefix_match.group(1).lower()
+        if candidate not in VALID_BACKENDS:
+            raise ValueError(f"unknown backend '{candidate}' in '{raw.strip()}'; expected one of {', '.join(VALID_BACKENDS)}")
+        backend = candidate
+        text = prefix_match.group(2).strip()
+
+    parts = [p.strip() for p in text.split("/")]
+    if len(parts) != 3 or not parts[0]:
+        raise ValueError(f"invalid member '{raw.strip()}': expected '[backend:] <provider> / <latest Family | pin: model-id> / <effort>'")
+    provider, model_part, effort = parts
+
+    effort_lower = effort.lower()
+    if effort_lower not in EFFORT_ORDER:
+        raise ValueError(f"invalid effort '{effort}' in '{raw.strip()}'; expected one of {', '.join(EFFORT_ORDER)}")
+
+    pin_match = re.match(r"^pin:\s*(\S.+)$", model_part, re.IGNORECASE)
+    latest_match = re.match(r"^latest\s+(\S.*)$", model_part, re.IGNORECASE)
+    if pin_match:
+        kind, value = "pin", pin_match.group(1).strip()
+    elif latest_match:
+        kind, value = "latest", latest_match.group(1).strip()
+    else:
+        raise ValueError(f"invalid model spec '{model_part}' in '{raw.strip()}': expected 'latest <Family>' or 'pin: <model-id>'")
+
+    return MemberSpec(raw.strip(), backend, provider.lower(), kind, value, effort_lower, non_blocking)
+
+
+def parse_gating_bots_value(raw: str) -> tuple[str, ...]:
+    cleaned = raw.strip().lower()
+    if not cleaned or cleaned == "none":
+        return ()
+    bots: list[str] = []
+    for part in cleaned.split(","):
+        name = part.strip()
+        if not name:
+            continue
+        if not BOT_NAME_RE.fullmatch(name):
+            raise ValueError(f"invalid gating_bots entry '{name}': must match ^[a-z0-9][a-z0-9-]{{3,}}$")
+        if any(name in status or status in name for status in STATUS_BOTS):
+            raise ValueError(f"invalid gating_bots entry '{name}': overlaps status bots ({', '.join(STATUS_BOTS)})")
+        if name not in bots:
+            bots.append(name)
+    return tuple(bots)
+
+
+def parse_config_text(text: str) -> dict[str, Any]:
+    schema = 1
+    reviewer: Optional[MemberSpec] = None
+    council: list[MemberSpec] = []
+    gating_bots: Optional[tuple[str, ...]] = None
+    errors: list[str] = []
+
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            m = re.match(r"^#\s*schema:\s*(\d+)\s*$", line, re.IGNORECASE)
+            if m:
+                schema = int(m.group(1))
+            continue
+        if ":" not in line:
+            errors.append(f"line {lineno}: expected 'key: value', got '{line}'")
+            continue
+        key, val = (p.strip() for p in line.split(":", 1))
+        key = key.lower()
+        try:
+            if key == "reviewer":
+                reviewer = parse_member_spec(val, allow_inherit=True)
+            elif key == "council":
+                items = [item.strip() for item in val.split(";") if item.strip()]
+                if not items:
+                    raise ValueError("council list is empty")
+                council.extend(parse_member_spec(item, allow_inherit=False) for item in items)
+            elif key == "gating_bots":
+                gating_bots = parse_gating_bots_value(val)
+            else:
+                errors.append(f"line {lineno}: unknown config key '{key}'")
+        except ValueError as exc:
+            errors.append(f"line {lineno}: {exc}")
+
+    return {"schema": schema, "reviewer": reviewer, "council": council, "gating_bots": gating_bots, "errors": errors}
+
+
+def load_config(path: Optional[Path] = None) -> dict[str, Any]:
+    cfg_path = path or default_config_path()
+    if not cfg_path.exists():
+        return {"exists": False, "path": str(cfg_path), "schema": 2, "reviewer": None, "council": [], "gating_bots": None, "errors": []}
+    parsed = parse_config_text(cfg_path.read_text(encoding="utf-8"))
+    parsed["exists"] = True
+    parsed["path"] = str(cfg_path)
+    return parsed
+
+
+def _run_quick(cmd: Sequence[str], timeout: int = 12) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(list(cmd), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return 127, "", "command not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout}s"
+
+
+def _read_codex_defaults() -> dict[str, str]:
+    cfg = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")) / "config.toml"
+    out: dict[str, str] = {}
+    if not cfg.exists():
+        return out
+    try:
+        for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("["):
+                break
+            m = re.match(r'^(model|model_reasoning_effort|sandbox_mode)\s*=\s*"([^"]+)"', stripped)
+            if m:
+                out[m.group(1)] = m.group(2)
+    except OSError:
+        pass
+    return out
+
+
+def _detect_claude() -> dict[str, Any]:
+    binary = shutil.which("claude")
+    info: dict[str, Any] = {"installed": bool(binary), "path": binary or "", "authenticated": False, "providers": ["anthropic"], "efforts": list(BACKEND_EFFORTS["claude"])}
+    if not binary:
+        return info
+    rc, stdout, _ = _run_quick([binary, "auth", "status"], timeout=10)
+    if rc == 0 and stdout.strip():
+        try:
+            info["authenticated"] = bool(json.loads(stdout).get("loggedIn"))
+        except ValueError:
+            pass
+    return info
+
+
+def _detect_codex() -> dict[str, Any]:
+    binary = shutil.which("codex")
+    defaults = _read_codex_defaults()
+    info: dict[str, Any] = {
+        "installed": bool(binary),
+        "path": binary or "",
+        "authenticated": False,
+        "providers": ["openai"],
+        "default_model": defaults.get("model", ""),
+        "efforts": list(BACKEND_EFFORTS["codex"]),
+    }
+    if not binary:
+        return info
+    rc, stdout, stderr = _run_quick([binary, "login", "status"], timeout=10)
+    info["authenticated"] = rc == 0 and "logged in" in (stdout + stderr).lower()
+    return info
+
+
+def _detect_pi() -> dict[str, Any]:
+    binary = shutil.which("pi")
+    info: dict[str, Any] = {"installed": bool(binary), "path": binary or "", "authenticated": False, "ready_providers": [], "models": [], "efforts": list(BACKEND_EFFORTS["pi"])}
+    if not binary:
+        return info
+    rc, stdout, _ = _run_quick([binary, "--list-models"], timeout=15)
+    if rc != 0:
+        return info
+    models: list[dict[str, str]] = []
+    providers: list[str] = []
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.lower().startswith("provider "):
+            continue
+        cols = re.split(r"\s{2,}", stripped)
+        if len(cols) >= 2:
+            prov, model_id = cols[0].strip(), cols[1].strip()
+            models.append({"provider": prov, "model": model_id})
+            if prov not in providers:
+                providers.append(prov)
+    info["models"] = models
+
+    def _check_provider(prov: str) -> Optional[str]:
+        p_rc, p_out, _ = _run_quick([binary, "auth", "check", "--provider", prov, "--json", "--no-refresh"], timeout=10)
+        if p_rc == 0 and p_out.strip():
+            try:
+                if str(json.loads(p_out).get("status", "")).lower() == "ready":
+                    return prov
+            except ValueError:
+                pass
+        return None
+
+    ready: list[str] = []
+    if providers:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(providers))) as pool:
+            ready = sorted(p for p in pool.map(_check_provider, providers) if p)
+    info["ready_providers"] = ready
+    info["authenticated"] = bool(ready)
+    return info
+
+
+def _detect_opencode() -> dict[str, Any]:
+    binary = shutil.which("opencode")
+    info: dict[str, Any] = {
+        "installed": bool(binary),
+        "path": binary or "",
+        "authenticated": False,
+        "auth_verified": False,
+        "configured_providers": [],
+        "models": [],
+        "efforts": list(BACKEND_EFFORTS["opencode"]),
+    }
+    if not binary:
+        return info
+    rc_p, out_p, _ = _run_quick([binary, "providers", "list"], timeout=10)
+    if rc_p == 0:
+        provs = [m.group(1).strip() for line in ANSI_RE.sub("", out_p).splitlines() if (m := re.search(r"●\s+(.+?)\s+(?:oauth|api)\b", line, re.IGNORECASE))]
+        info["configured_providers"] = provs
+        info["authenticated"] = bool(provs)
+    rc_m, out_m, _ = _run_quick([binary, "models"], timeout=15)
+    if rc_m == 0:
+        info["models"] = [ln.strip() for ln in ANSI_RE.sub("", out_m).splitlines() if "/" in ln.strip()]
+    return info
+
+
+def _detect_gh() -> dict[str, Any]:
+    binary = shutil.which("gh")
+    if not binary:
+        return {"installed": False, "authenticated": False}
+    rc, _, _ = _run_quick([binary, "auth", "status"], timeout=10)
+    return {"installed": True, "path": binary, "authenticated": rc == 0}
+
+
+def detect_capabilities() -> dict[str, Any]:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+        futs = {
+            "claude": pool.submit(_detect_claude),
+            "codex": pool.submit(_detect_codex),
+            "pi": pool.submit(_detect_pi),
+            "opencode": pool.submit(_detect_opencode),
+            "gh": pool.submit(_detect_gh),
+        }
+        return {"backends": {k: futs[k].result() for k in ("claude", "codex", "pi", "opencode")}, "gh": futs["gh"].result()}
+
+
+def _version_sort_key(model_id: str) -> tuple[Any, ...]:
+    return tuple((1, int(p)) if p.isdigit() else (0, p) for p in re.split(r"(\d+)", model_id.lower()))
+
+
+def _family_matches(family: str, model_id: str) -> bool:
+    tokens = [t for t in re.split(r"[\s._-]+", family.lower()) if t]
+    lowered = model_id.lower()
+    return bool(tokens) and all(tok in lowered for tok in tokens)
+
+
+def _resolve_on_claude(spec: MemberSpec, claude: dict[str, Any]) -> ResolvedMember:
+    effort = clamp_effort(spec.effort, "claude")
+    if not claude.get("installed"):
+        return ResolvedMember.fail(spec, "claude", effort, "claude CLI not installed")
+    if not claude.get("authenticated"):
+        return ResolvedMember.fail(spec, "claude", effort, "claude CLI not authenticated (run `claude auth login`)")
+    if spec.provider not in ("anthropic", "claude"):
+        return ResolvedMember.fail(spec, "claude", effort, f"claude CLI only supports anthropic models, not '{spec.provider}'")
+    if spec.model_kind == "pin":
+        return ResolvedMember.ok(spec, "claude", "anthropic", spec.model_value, effort)
+    fam = spec.model_value.lower()
+    if fam in ("default", "claude"):
+        return ResolvedMember.ok(spec, "claude", "anthropic", "opus", effort)
+    for alias in CLAUDE_ALIASES:
+        if alias in fam:
+            return ResolvedMember.ok(spec, "claude", "anthropic", alias, effort)
+    return ResolvedMember.fail(spec, "claude", effort, f"claude CLI has no alias for family '{spec.model_value}'; use opus/sonnet/haiku/fable or pin: <model-id>")
+
+
+def _resolve_on_codex(spec: MemberSpec, codex: dict[str, Any]) -> ResolvedMember:
+    effort = clamp_effort(spec.effort, "codex")
+    if not codex.get("installed"):
+        return ResolvedMember.fail(spec, "codex", effort, "codex CLI not installed")
+    if not codex.get("authenticated"):
+        return ResolvedMember.fail(spec, "codex", effort, "codex CLI not authenticated (run `codex login`)")
+    if spec.provider not in ("openai", "codex"):
+        return ResolvedMember.fail(spec, "codex", effort, f"codex CLI only supports openai models, not '{spec.provider}'")
+    if spec.model_kind == "pin":
+        return ResolvedMember.ok(spec, "codex", "openai", spec.model_value, effort)
+    fam = spec.model_value.lower()
+    default_model = str(codex.get("default_model") or "")
+    if fam in ("default", "codex"):
+        return ResolvedMember.ok(spec, "codex", "openai", default_model or "default", effort)
+    if default_model and _family_matches(fam, default_model):
+        return ResolvedMember.ok(spec, "codex", "openai", default_model, effort)
+    return ResolvedMember.fail(
+        spec,
+        "codex",
+        effort,
+        f"codex default model is '{default_model or 'unset'}', which does not match family '{spec.model_value}'; "
+        f"use 'codex: openai / pin: <model-id> / {effort}' or 'codex: openai / latest default / {effort}'",
+    )
+
+
+def _resolve_on_pi(spec: MemberSpec, pi: dict[str, Any]) -> ResolvedMember:
+    effort = clamp_effort(spec.effort, "pi")
+    if not pi.get("installed"):
+        return ResolvedMember.fail(spec, "pi", effort, "pi CLI not installed")
+    ready = sorted(set(pi.get("ready_providers") or []))
+    if not ready:
+        return ResolvedMember.fail(spec, "pi", effort, "no authenticated providers found in pi (`pi auth check`)")
+
+    ready_set = set(ready)
+    all_models = [m for m in (pi.get("models") or []) if m.get("provider") in ready_set]
+    if spec.provider == "pi":
+        candidates = all_models
+    else:
+        candidates = [
+            m
+            for m in all_models
+            if m["provider"].lower() == spec.provider or m["provider"].lower().startswith(f"{spec.provider}-")
+        ]
+    if not candidates:
+        return ResolvedMember.fail(spec, "pi", effort, f"provider '{spec.provider}' is not ready in pi (ready: {', '.join(ready)})")
+
+    if spec.model_kind == "pin":
+        needle = spec.model_value.lower()
+        matched = [m for m in candidates if m["model"].lower() == needle or f"{m['provider']}/{m['model']}".lower() == needle]
+        if matched:
+            chosen = matched[0]
+            return ResolvedMember.ok(spec, "pi", chosen["provider"], f"{chosen['provider']}/{chosen['model']}", effort)
+        return ResolvedMember.fail(spec, "pi", effort, f"pinned model '{spec.model_value}' not found for '{spec.provider}' in pi")
+
+    matched = [m for m in candidates if _family_matches(spec.model_value, m["model"]) or _family_matches(spec.model_value, f"{m['provider']} {m['model']}")]
+    if matched:
+        chosen = sorted(matched, key=lambda m: _version_sort_key(m["model"]))[-1]
+        return ResolvedMember.ok(spec, "pi", chosen["provider"], f"{chosen['provider']}/{chosen['model']}", effort)
+    return ResolvedMember.fail(spec, "pi", effort, f"no ready pi model matched '{spec.provider} / latest {spec.model_value}'")
+
+
+def _resolve_on_opencode(spec: MemberSpec, oc: dict[str, Any]) -> ResolvedMember:
+    effort = clamp_effort(spec.effort, "opencode")
+    if not oc.get("installed"):
+        return ResolvedMember.fail(spec, "opencode", effort, "opencode CLI not installed")
+    models: list[str] = list(oc.get("models") or [])
+    if not models:
+        return ResolvedMember.fail(spec, "opencode", effort, "opencode returned no available models")
+    if spec.model_kind == "pin":
+        needle = spec.model_value.lower()
+        exact = [m for m in models if m.lower() in (needle, f"{spec.provider}/{needle}")]
+        if exact:
+            return ResolvedMember.ok(spec, "opencode", spec.provider, exact[0], effort)
+        return ResolvedMember.fail(spec, "opencode", effort, f"opencode model '{spec.model_value}' not found")
+    scoped = [m for m in models if m.lower().startswith(f"{spec.provider}/")]
+    if not scoped:
+        return ResolvedMember.fail(spec, "opencode", effort, f"no opencode models found under provider '{spec.provider}'")
+    matched = [m for m in scoped if _family_matches(spec.model_value, m)]
+    if matched:
+        return ResolvedMember.ok(spec, "opencode", spec.provider, sorted(matched, key=_version_sort_key)[-1], effort)
+    return ResolvedMember.fail(spec, "opencode", effort, f"no opencode model matched '{spec.provider} / latest {spec.model_value}'")
+
+
+def resolve_member(spec: MemberSpec, caps: dict[str, Any], *, mode: str = "cli") -> ResolvedMember:
+    if spec.inherit_parent or spec.backend == "native":
+        return ResolvedMember.ok(spec, "native", spec.provider or "native", spec.model_value or "inherit-parent", spec.effort, note="run via host native read-only subagent")
+    if spec.backend == "t3" or (mode == "t3" and spec.backend == "auto"):
+        return ResolvedMember.ok(spec, "t3", spec.provider, f"{spec.model_kind}: {spec.model_value}", spec.effort, note="resolve via orchestrator_capabilities and delegate_task")
+
+    backends = caps.get("backends") or {}
+    resolvers = {
+        "claude": lambda: _resolve_on_claude(spec, backends.get("claude") or {}),
+        "codex": lambda: _resolve_on_codex(spec, backends.get("codex") or {}),
+        "pi": lambda: _resolve_on_pi(spec, backends.get("pi") or {}),
+        "opencode": lambda: _resolve_on_opencode(spec, backends.get("opencode") or {}),
+    }
+    if spec.backend in resolvers:
+        return resolvers[spec.backend]()
+
+    order = ["claude", "pi"] if spec.provider in ("anthropic", "claude") else ["codex", "pi"] if spec.provider in ("openai", "codex") else ["pi"]
+    failures: list[str] = []
+    for candidate in order:
+        res = resolvers[candidate]()
+        if res.resolved:
+            return res
+        failures.append(f"{candidate}: {res.error}")
+    return ResolvedMember.fail(spec, "unresolved", spec.effort, "; ".join(failures))
+
+
+def build_cli_command(resolved: ResolvedMember, repo: Path, prompt: str, *, codex_out_file: Optional[Path] = None) -> list[str]:
+    if resolved.backend == "claude":
+        cmd = [
+            "claude", "-p", "--no-session-persistence", "--permission-mode", "plan", "--permission-prompts", "none",
+            "--tools", "Read,Grep,Glob,Bash",
+            "--allowedTools", "Read,Grep,Glob,Bash(git diff*),Bash(git status*),Bash(git show*),Bash(git log*)",
+            "--effort", resolved.effort, "--output-format", "json", "--disable-slash-commands",
+        ]
+        if resolved.model:
+            cmd.extend(["--model", resolved.model])
+        return [*cmd, prompt]
+
+    if resolved.backend == "codex":
+        cmd = ["codex", "exec", "-s", "read-only", "--ephemeral", "-C", str(repo), "-c", f'model_reasoning_effort="{resolved.effort}"', "--json"]
+        if resolved.model and resolved.model != "default":
+            cmd.extend(["-m", resolved.model])
+        if codex_out_file is not None:
+            cmd.extend(["-o", str(codex_out_file)])
+        return [*cmd, prompt]
+
+    if resolved.backend == "pi":
+        cmd = ["pi", "-p", "--no-session", "--no-skills", "--no-extensions", "--no-mcp", "--tools", "read,grep,find,ls", "--thinking", resolved.effort, "--mode", "json"]
+        if resolved.model:
+            cmd.extend(["--model", resolved.model])
+        return [*cmd, "--", prompt]
+
+    if resolved.backend == "opencode":
+        cmd = ["opencode", "run", "--pure", "--format", "json", "--dir", str(repo), "-m", resolved.model]
+        if resolved.effort:
+            cmd.extend(["--variant", resolved.effort])
+        return [*cmd, prompt]
+
+    raise ValueError(f"backend '{resolved.backend}' cannot run as a local CLI")
+
+
+def _extract_verdict_and_score(text: str) -> tuple[Optional[str], Optional[str]]:
+    vm = VERDICT_RE.search(text or "")
+    sm = SCORE_RE.search(text or "")
+    return (vm.group(1).upper() if vm else None), (f"{sm.group(1)}/10" if sm else None)
+
+
+def _parse_claude_output(stdout: str) -> tuple[str, Optional[str], Optional[dict[str, Any]], str]:
+    data = json.loads(stdout)
+    text = str(data.get("result") or "")
+    error = text if data.get("is_error") else ""
+    model_usage = data.get("modelUsage") or {}
+    resolved_model = None
+    if isinstance(model_usage, dict) and model_usage:
+        ranked = sorted(model_usage.items(), key=lambda kv: (0 if "haiku" in kv[0].lower() else 1, float((kv[1] or {}).get("costUSD") or 0.0)), reverse=True)
+        resolved_model = ranked[0][0]
+    usage = {"input_tokens": (data.get("usage") or {}).get("input_tokens"), "output_tokens": (data.get("usage") or {}).get("output_tokens"), "total_cost_usd": data.get("total_cost_usd")}
+    return text, resolved_model, usage, error
+
+
+def _parse_codex_output(stdout: str, out_file: Optional[Path]) -> tuple[str, Optional[str], Optional[dict[str, Any]], str]:
+    text = out_file.read_text(encoding="utf-8", errors="replace").strip() if out_file and out_file.exists() else ""
+    usage, last_msg, error = None, "", ""
+    for line in stdout.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        etype = ev.get("type")
+        if etype == "item.completed" and (ev.get("item") or {}).get("type") == "agent_message":
+            last_msg = str((ev.get("item") or {}).get("text") or last_msg)
+        elif etype == "turn.completed" and ev.get("usage"):
+            usage = ev["usage"]
+        elif etype in ("error", "turn.failed"):
+            error = str(ev.get("message") or ev.get("error") or line)
+    return text or last_msg, None, usage, error
+
+
+def _parse_pi_output(stdout: str) -> tuple[str, Optional[str], Optional[dict[str, Any]], str]:
+    last_text, model, usage, error = "", None, None, ""
+
+    def _inspect_msg(msg: dict[str, Any]) -> None:
+        nonlocal last_text, model, usage, error
+        if msg.get("role") != "assistant":
+            return
+        if msg.get("model"):
+            model = str(msg["model"])
+        if msg.get("usage"):
+            usage = msg["usage"]
+        if msg.get("stopReason") == "error" or msg.get("errorMessage"):
+            error = str(msg.get("errorMessage") or "assistant returned stopReason=error")
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            last_text = content.strip()
+        elif isinstance(content, list):
+            joined = "".join(str(c.get("text") or "") for c in content if isinstance(c, dict) and c.get("type") == "text").strip()
+            if joined:
+                last_text = joined
+
+    for line in stdout.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(ev.get("message"), dict):
+            _inspect_msg(ev["message"])
+        for item in ev.get("messages") or ():
+            if isinstance(item, dict):
+                _inspect_msg(item)
+        if ev.get("type") == "error":
+            error = str(ev.get("error") or ev.get("message") or line)
+    return last_text, model, usage, error
+
+
+def _parse_opencode_output(stdout: str) -> tuple[str, Optional[str], Optional[dict[str, Any]], str]:
+    chunks: list[str] = []
+    error = ""
+    for line in stdout.splitlines():
+        if not line.lstrip().startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == "error":
+            err_obj = ev.get("error") or {}
+            data = err_obj.get("data") if isinstance(err_obj, dict) else {}
+            error = str((data or {}).get("message") or err_obj or line)
+        elif ev.get("type") == "text":
+            text = (ev.get("part") or {}).get("text")
+            if text:
+                chunks.append(str(text))
+    return "".join(chunks).strip(), None, None, error
+
+
+def _result_record(resolved: ResolvedMember, *, ok: bool = False, text: str = "", model: Optional[str] = None, usage: Optional[dict[str, Any]] = None, duration_s: float = 0.0, error: str = "") -> dict[str, Any]:
+    verdict, score = _extract_verdict_and_score(text) if ok else (None, None)
+    return {
+        "raw": resolved.spec.raw,
+        "backend": resolved.backend,
+        "provider": resolved.provider,
+        "model": model or resolved.model,
+        "effort": resolved.effort,
+        "non_blocking": resolved.non_blocking,
+        "ok": ok,
+        "verdict": verdict,
+        "score": score,
+        "text": text,
+        "usage": usage,
+        "duration_s": round(duration_s, 2),
+        "error": error,
+    }
+
+
+def _git_status_snapshot(repo: Path) -> Optional[str]:
+    rc, out, _ = _run_quick(["git", "-C", str(repo), "status", "--porcelain"], timeout=10)
+    return out if rc == 0 else None
+
+
+def execute_member(
+    resolved: ResolvedMember,
+    repo: Path,
+    prompt: str,
+    *,
+    timeout: int = 300,
+    cancel_event: Optional[threading.Event] = None,
+) -> dict[str, Any]:
+    if not resolved.resolved:
+        return _result_record(resolved, error=resolved.error)
+    if resolved.backend in ("t3", "native"):
+        return _result_record(resolved, error=f"member targets '{resolved.backend}' backend; invoke via host tool")
+
+    t0 = time.time()
+    codex_out: Optional[Path] = None
+    proc: Optional[subprocess.Popen[str]] = None
+    try:
+        if resolved.backend == "codex":
+            fd, tmp_name = tempfile.mkstemp(prefix="estack-codex-", suffix=".txt")
+            os.close(fd)
+            codex_out = Path(tmp_name)
+
+        cmd = build_cli_command(resolved, repo, prompt, codex_out_file=codex_out)
+        proc = subprocess.Popen(cmd, cwd=str(repo), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        deadline = t0 + timeout
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return _result_record(resolved, duration_s=time.time() - t0, error="skipped after blocking seats completed")
+            if time.time() >= deadline:
+                proc.kill()
+                proc.wait()
+                return _result_record(resolved, duration_s=time.time() - t0, error=f"{resolved.backend} timed out after {timeout}s")
+            time.sleep(0.1)
+
+        stdout, stderr = proc.communicate()
+        duration = time.time() - t0
+
+        parsers = {
+            "claude": lambda: _parse_claude_output(stdout),
+            "codex": lambda: _parse_codex_output(stdout, codex_out),
+            "pi": lambda: _parse_pi_output(stdout),
+            "opencode": lambda: _parse_opencode_output(stdout),
+        }
+        try:
+            text, actual_model, usage, parse_err = parsers[resolved.backend]()
+        except Exception as exc:
+            text, actual_model, usage, parse_err = "", None, None, f"failed to parse {resolved.backend} output: {exc}"
+
+        if proc.returncode != 0 or parse_err:
+            stderr_tail = stderr.strip().splitlines()[-1] if stderr.strip() else ""
+            return _result_record(resolved, model=actual_model, usage=usage, duration_s=duration, text=text, error=parse_err or stderr_tail or f"{resolved.backend} exited {proc.returncode}")
+        if not text.strip():
+            return _result_record(resolved, model=actual_model, usage=usage, duration_s=duration, error=f"{resolved.backend} returned empty output")
+        return _result_record(resolved, ok=True, text=text, model=actual_model, usage=usage, duration_s=duration)
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+        if codex_out is not None and codex_out.exists():
+            try:
+                codex_out.unlink()
+            except OSError:
+                pass
+
+
+def _load_role_specs(role: str, member_arg: Optional[str], cfg: dict[str, Any]) -> list[MemberSpec]:
+    if member_arg:
+        return [parse_member_spec(m.strip(), allow_inherit=(role == "reviewer")) for m in member_arg.split(";") if m.strip()]
+    if role == "reviewer":
+        return [cfg["reviewer"]] if cfg["reviewer"] else [parse_member_spec("openai / latest Sol / high", allow_inherit=True)]
+    if cfg["council"]:
+        return list(cfg["council"])
+    return [
+        parse_member_spec("anthropic / latest Opus / high"),
+        parse_member_spec("google / latest Gemini Neon / high"),
+        parse_member_spec("openai / latest Sol / high"),
+    ]
+
+
+def cmd_detect(args: argparse.Namespace) -> int:
+    caps = detect_capabilities()
+    if args.json:
+        print(json.dumps(caps, indent=2))
+        return 0
+    print("Detected local CLI backends:")
+    for name, info in caps["backends"].items():
+        if not info.get("installed"):
+            print(f"  - {name}: not installed")
+            continue
+        status = "authenticated" if info.get("authenticated") else "not authenticated"
+        extra = ""
+        if name == "codex" and info.get("default_model"):
+            extra = f" (default model: {info['default_model']})"
+        elif name == "pi":
+            extra = f" (ready providers: {', '.join(info.get('ready_providers') or ['none'])})"
+        elif name == "opencode":
+            extra = f" (configured: {', '.join(info.get('configured_providers') or ['none'])}; unverified offline)"
+        print(f"  - {name}: {status}{extra}")
+    gh_info = caps["gh"]
+    print(f"  - gh: {'authenticated' if gh_info.get('authenticated') else ('installed, not authenticated' if gh_info.get('installed') else 'not installed')}")
+    return 0
+
+
+def cmd_resolve(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config).expanduser() if args.config else None)
+    if cfg["errors"]:
+        out = {"ok": False, "config_path": cfg["path"], "errors": cfg["errors"], "members": []}
+        print(json.dumps(out, indent=2) if args.json else "\n".join(cfg["errors"]))
+        return 2
+
+    specs = _load_role_specs(args.role, args.member, cfg)
+    resolved = [resolve_member(s, detect_capabilities(), mode=args.mode) for s in specs]
+    all_ok = all(r.resolved or r.non_blocking for r in resolved)
+    payload = {
+        "ok": all_ok,
+        "role": args.role,
+        "mode": args.mode,
+        "config_path": cfg["path"],
+        "config_exists": cfg["exists"],
+        "distinct_providers": len({r.provider for r in resolved if r.resolved}),
+        "members": [r.to_dict() for r in resolved],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for r in resolved:
+            state = "OK" if r.resolved else "BLOCKED"
+            print(f"[{state}] {r.spec.raw} => {f'{r.backend} -> {r.model} ({r.effort})' if r.resolved else r.error}")
+    return 0 if all_ok else 1
+
+
+def cmd_validate(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config).expanduser() if args.config else None)
+    if not cfg["exists"]:
+        msg = f"config file does not exist: {cfg['path']}"
+        print(json.dumps({"ok": False, "errors": [msg]}, indent=2) if args.json else msg)
+        return 1
+    errors = list(cfg["errors"])
+    resolved_summary: dict[str, Any] = {}
+    if not errors:
+        caps = detect_capabilities()
+        if cfg["reviewer"]:
+            r = resolve_member(cfg["reviewer"], caps, mode=args.mode)
+            resolved_summary["reviewer"] = r.to_dict()
+            if not r.resolved:
+                errors.append(f"reviewer unresolved: {r.error}")
+        if cfg["council"]:
+            c_res = [resolve_member(m, caps, mode=args.mode) for m in cfg["council"]]
+            resolved_summary["council"] = [r.to_dict() for r in c_res]
+            errors.extend(f"council member '{r.spec.raw}' unresolved: {r.error}" for r in c_res if not r.resolved and not r.non_blocking)
+
+    payload = {
+        "ok": not errors,
+        "path": cfg["path"],
+        "schema": cfg["schema"],
+        "gating_bots": list(cfg["gating_bots"]) if cfg["gating_bots"] is not None else None,
+        "resolved": resolved_summary,
+        "errors": errors,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    elif not errors:
+        print(f"OK: {cfg['path']} (schema {cfg['schema']})")
+    else:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+    return 0 if not errors else 1
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    repo = Path(args.repo).expanduser().resolve()
+    if not repo.is_dir():
+        print(f"repo directory does not exist: {repo}", file=sys.stderr)
+        return 2
+
+    if args.prompt_file == "-":
+        prompt = sys.stdin.read()
+    elif args.prompt_file:
+        prompt = Path(args.prompt_file).read_text(encoding="utf-8")
+    elif args.prompt:
+        prompt = args.prompt
+    else:
+        print("provide --prompt-file or --prompt", file=sys.stderr)
+        return 2
+
+    cfg = load_config(Path(args.config).expanduser() if args.config else None)
+    if cfg["errors"]:
+        print("\n".join(cfg["errors"]), file=sys.stderr)
+        return 2
+
+    specs = _load_role_specs(args.role, args.member, cfg)
+    resolved = [resolve_member(s, detect_capabilities(), mode="cli") for s in specs]
+    if any(not r.resolved and not r.non_blocking for r in resolved):
+        payload = {
+            "ok": False,
+            "role": args.role,
+            "repo": str(repo),
+            "error": "one or more blocking members could not be resolved",
+            "results": [_result_record(r, error=r.error) for r in resolved],
+        }
+        print(json.dumps(payload, indent=2) if args.json else payload["error"])
+        return 1
+
+    before_status = _git_status_snapshot(repo)
+    runnable = [r for r in resolved if r.resolved]
+    nb_cancel = threading.Event()
+    results_by_idx: dict[int, dict[str, Any]] = {}
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(runnable))) as pool:
+        blocking_futs: list[concurrent.futures.Future[dict[str, Any]]] = []
+        fut_to_idx: dict[concurrent.futures.Future[dict[str, Any]], int] = {}
+        for idx, member in enumerate(resolved):
+            if not member.resolved:
+                results_by_idx[idx] = _result_record(member, error=member.error)
+                continue
+            cancel_ev = nb_cancel if member.non_blocking else None
+            fut = pool.submit(execute_member, member, repo, prompt, timeout=args.timeout, cancel_event=cancel_ev)
+            fut_to_idx[fut] = idx
+            if not member.non_blocking:
+                blocking_futs.append(fut)
+
+        if blocking_futs:
+            concurrent.futures.wait(blocking_futs)
+            nb_cancel.set()
+
+        for fut, idx in fut_to_idx.items():
+            results_by_idx[idx] = fut.result()
+
+    results = [results_by_idx[i] for i in range(len(resolved))]
+    after_status = _git_status_snapshot(repo)
+    mutated = before_status is not None and after_status is not None and before_status != after_status
+    blocking_ok = all(r["ok"] for r in results if not r["non_blocking"])
+
+    payload = {
+        "ok": blocking_ok and not mutated,
+        "role": args.role,
+        "repo": str(repo),
+        "distinct_providers": len({r["provider"] for r in results if r["ok"]}),
+        "repo_mutated": mutated,
+        "results": results,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for r in results:
+            tag = "OK" if r["ok"] else "FAIL"
+            print(f"=== [{tag}] {r['backend']}:{r['model']} ({r['effort']}, {r['duration_s']}s) ===")
+            print(r["text"] if r["ok"] else f"ERROR: {r['error']}")
+        if mutated:
+            print("WARNING: working tree status changed during read-only review", file=sys.stderr)
+    return 0 if payload["ok"] else 1
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="estack-runner", description="Portable capability detector and read-only review runner for estack.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_det = sub.add_parser("detect", help="Detect installed and authenticated local agent CLIs.")
+    p_det.add_argument("--json", action="store_true")
+    p_det.set_defaults(func=cmd_detect)
+
+    p_res = sub.add_parser("resolve", help="Resolve configured reviewer or council members.")
+    p_res.add_argument("--role", choices=("reviewer", "council"), default="reviewer")
+    p_res.add_argument("--mode", choices=("cli", "t3", "auto"), default="cli")
+    p_res.add_argument("--config")
+    p_res.add_argument("--member")
+    p_res.add_argument("--json", action="store_true")
+    p_res.set_defaults(func=cmd_resolve)
+
+    p_val = sub.add_parser("validate", help="Validate estack config.md syntax and resolvability.")
+    p_val.add_argument("--mode", choices=("cli", "t3", "auto"), default="cli")
+    p_val.add_argument("--config")
+    p_val.add_argument("--json", action="store_true")
+    p_val.set_defaults(func=cmd_validate)
+
+    p_run = sub.add_parser("run", help="Run read-only review(s) through resolved local CLI backends.")
+    p_run.add_argument("--role", choices=("reviewer", "council"), required=True)
+    p_run.add_argument("--repo", default=".")
+    p_run.add_argument("--prompt-file")
+    p_run.add_argument("--prompt")
+    p_run.add_argument("--config")
+    p_run.add_argument("--member")
+    p_run.add_argument("--timeout", type=int, default=300)
+    p_run.add_argument("--json", action="store_true")
+    p_run.set_defaults(func=cmd_run)
+
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
