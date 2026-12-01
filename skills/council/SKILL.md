@@ -8,21 +8,22 @@ description: Trigger this if the user says 'council'.
 ## Config override
 
 If `${ESTACK_CONFIG:-~/.config/estack/config.md}` exists, read it first. If it
-defines `council`, use its member list (respecting any `(non-blocking)` marker)
-instead of the default 3-provider selection below:
+defines `council`, use its member list (respecting any `(non-blocking)` marker
+and optional `<backend>:` prefix) instead of the default 3-provider selection:
 
-- Resolve each `<provider> / latest <Family> / <effort>` (or `pin: <model-id>`)
-  via `orchestrator_capabilities` in T3 Code, mapping `<effort>` to the model's
-  actual option key (`effort`, `reasoningEffort`, `thought_level`, or
-  `thinking`) and clamping to the closest supported value at or below the
-  target.
-- If a configured member is unavailable, report it instead of substituting.
-- If the configured list spans fewer than 3 distinct providers, run the
-  configured list as-is and disclose the actual count in the PR review section
-  (add `Providers: <N>` under `Rounds:`) rather than presenting it as a
-  3-provider council.
-- Delegated child tasks do not read this config file; the parent resolves each
-  member and passes it explicitly.
+- **In T3 Code** (for seats without a local CLI prefix): resolve via
+  `orchestrator_capabilities`, map `<effort>` to the model's option key
+  (`effort`, `reasoningEffort`, `thought_level`, or `thinking`) clamped at or
+  below target, and launch `delegate_task` in parallel. Delegated children do
+  not read `config.md`; pass resolved targets explicitly.
+- **Outside T3 Code** (or for seats prefixed `codex:`, `claude:`, `pi:`,
+  `opencode:`): run `../setup-estack/scripts/estack-runner run --role council --repo <abs-path> --prompt-file <file> --json`
+  (absolute path from the installed `setup-estack` skill). Use native read-only
+  subagents only for `native:` seats.
+- If a configured blocking member is unavailable, report it and stop. Never
+  silently substitute. If the configured list spans fewer than 3 distinct
+  providers, run it as-is and disclose `Providers: <N>` under `Rounds:` in the
+  PR review table.
 
 Before an audit, address outstanding PR comments, fix known issues, and run
 relevant checks. Give council the updated implementation; do not defer known

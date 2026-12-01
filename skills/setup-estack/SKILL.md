@@ -1,49 +1,56 @@
 ---
 name: setup-estack
-description: Configure which models and gating bots estack uses. Detects available providers and writes ~/.config/estack/config.md so different provider subscriptions work out of the box. Use for /setup-estack, "setup estack", "configure estack", or changing estack models.
+description: Configure which models, backends, and gating bots estack uses across harnesses. Detects authenticated local CLIs (claude, codex, pi, opencode) and host capabilities, then writes ~/.config/estack/config.md. Use for /setup-estack, $setup-estack, "setup estack", "configure estack", or changing estack models.
 ---
 
 # Setup estack
 
-Write estack's user configuration to a single file:
+Write estack's user configuration to a single portable file:
 
 `${ESTACK_CONFIG:-~/.config/estack/config.md}`
 
 Do not write copies into `~/.claude/rules/` or `~/.cursor/rules/`. Estack skills
-read this file on demand, so unrelated sessions pay zero context cost and all
-harnesses stay in sync.
+read this file on demand so unrelated sessions pay zero context cost and all
+harnesses share one source of truth.
 
-## Config format
+## Config format (`schema: 2`, backward-compatible with `schema: 1`)
 
-Store **intent** (`provider / latest Family / effort`) instead of brittle
-versioned slugs or provider-specific option names. Only use `pin: <model-id>`
-when the user explicitly wants to lock an exact version.
+Store **intent** with an optional `<backend>:` prefix (`auto`, `t3`, `codex`,
+`claude`, `pi`, `opencode`, `native`). Omit `<backend>:` to route automatically
+(T3 Code uses `orchestrator_capabilities` when available; other harnesses route
+through `scripts/estack-runner` to authenticated local CLIs). Use `pin: <model-id>`
+when locking an exact version.
 
 ```markdown
 # estack configuration
-# schema: 1
+# schema: 2
 # Delete any line to fall back to the skill default.
-# Format: <provider> / <latest Family | pin: model-id> / <effort>
+# Format: [backend:] <provider> / <latest Family | pin: model-id> / <effort> [(non-blocking)]
 # Supported alias for reviewer: inherit-parent
 
 reviewer: openai / latest Sol / high
-council: anthropic / latest Opus / high; google / latest Gemini Neon / high; openai / latest Sol / high
+council: anthropic / latest Opus / high; openai / latest Sol / high; pi / latest Kimi Pro / high
 gating_bots: none
 ```
 
 ## Steps
 
-### 1. Detect available providers and models
+### 1. Detect available backends and models
 
-- **In T3 Code:** call `orchestrator_capabilities`. List enabled providers where
-  `canRunChildTask` is true, along with their available model families and
-  supported effort values (`effort`, `reasoningEffort`, `thought_level`, or
-  `thinking`).
-- **Outside T3 Code:** enumerate the models your harness can pass to a subagent,
-  or ask the user which providers and models they have access to.
+Run `scripts/estack-runner detect --json` from this skill's directory (use its
+absolute path). It checks installed and authenticated local CLIs (`claude`,
+`codex`, `pi`, `opencode`) plus `gh` auth.
 
-Never write a provider, family, or pinned model ID you have not confirmed is
-available. `inherit-parent` is always valid for `reviewer`.
+- **In T3 Code:** also call `orchestrator_capabilities` and merge enabled
+  providers where `canRunChildTask` is true. Note which providers exist only in
+  T3 Code vs also via local CLIs.
+- **Outside T3 Code:** rely on `estack-runner detect --json` plus your harness's
+  native subagent capability (`inherit-parent`). Do not assume an installed CLI
+  works unless `authenticated` is true (note `opencode` keys are not verified
+  offline; only pick `opencode:` after confirming credentials work).
+
+Never write a provider, backend, family, or pinned model ID you have not
+confirmed is available. `inherit-parent` is always valid for `reviewer`.
 
 ### 2. Load current state
 
@@ -57,43 +64,40 @@ Prefer your harness's structured-question tool (`AskUserQuestion`,
 fields:
 
 1. **`reviewer`** (used by `sol-loop`, `full-send`, and `full-stop`):
-   - Offer the strongest detected model families at `high` effort (defaulting to
-     `openai / latest Sol / high` when available), plus `inherit-parent` (runs
-     on the parent chat model).
-   - Note that if the configured reviewer is unavailable at runtime, the skill
-     blocks and reports rather than silently downgrading.
+   - Offer the strongest detected model/backend at `high` effort (defaulting to
+     `openai / latest Sol / high` when resolvable, or `codex: openai / latest default / high`),
+     plus `inherit-parent` (runs a read-only native subagent on the parent chat model).
+   - Remind the user that if the configured reviewer is unavailable at runtime,
+     the skill blocks and reports rather than silently downgrading.
 
 2. **`council`** (used by `council`):
-   - If 3 or more distinct enabled providers are detected, recommend 1 flagship
-     model from each at `high` effort (for example `anthropic / latest Opus / high`,
-     `google / latest Gemini Neon / high`, `openai / latest Sol / high`).
-   - If only 1 or 2 providers are detected, let the user explicitly pick a
-     2-provider or multi-family list (and optionally mark a seat
-     `(non-blocking)`). Note that `council` will disclose the actual provider
-     count in its PR review table instead of claiming a 3-provider council.
+   - If 3 or more distinct authenticated providers are available, recommend 1
+     strong model from each at `high` effort.
+   - If only 1 or 2 providers are available (or portable CLI seats differ from
+     T3-only seats), let the user explicitly pick their seats and optionally
+     mark any T3-only or slower seat `(non-blocking)`. `council` discloses the
+     actual provider count (`Providers: <N>`) instead of claiming a 3-provider
+     council.
 
-3. **`gating_bots`** (optional, used by `babysit-pr` when running `pr-wait`):
+3. **`gating_bots`** (optional, used by `babysit-pr` and `pr-wait`):
    - Default to `none` unless the user's repos require review bots such as
      `greptile, macroscope`.
-   - Note that multiple bots use **OR** semantics (any one reviewing the head
-     satisfies `--until ready`), and this setting applies to `pr-wait` only (T3
-     Code's `watch_pull_request` does not track gating bots).
+   - Multiple bots use **OR** semantics (any one reviewing the head satisfies
+     `--until ready`). `pr-wait` reads this field automatically when
+     `--gating-bots` is omitted; in T3 Code, `babysit-pr` checks these bots
+     explicitly alongside `watch_pull_request`.
 
-### 4. Validate and write
+### 4. Write and validate
 
-- Every configured provider/family (or `pin: <model-id>`) must match the
-  detected set (`inherit-parent` always passes for `reviewer`).
-- Every entry in `gating_bots` (unless `none`) must match `^[a-z0-9][a-z0-9-]{3,}$`
-  and must not match a status bot (`github-actions`, `vercel`, `netlify`,
-  `railway`, `cloudflare`).
 - Create the parent directory if needed and overwrite the whole file cleanly so
   re-runs are idempotent.
+- Run `scripts/estack-runner validate --mode <t3|cli> --json` (`--mode t3` inside
+  T3 Code, `--mode cli` elsewhere) to verify syntax, `gating_bots` rules, and
+  resolvability. Fix any validation errors before finishing.
 
 ### 5. Report
 
-Report the exact file path written and the active selections. Remind the user:
-- Changes take effect immediately on the next skill run (no session restart
-  needed).
-- In T3 Code, delegated child tasks do not re-read this file; the parent thread
-  resolves models and options once and passes them explicitly.
-- Re-run `/setup-estack` or edit/delete lines in the file at any time.
+Report the exact file path written, active selections, and whether each seat
+resolves in local CLI mode as well as T3 Code (if applicable). Remind the user:
+- Changes take effect immediately on the next skill run.
+- Re-run `/setup-estack` (or `$setup-estack`) or edit/delete lines anytime.

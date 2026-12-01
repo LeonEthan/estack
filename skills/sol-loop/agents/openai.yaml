@@ -1,0 +1,4 @@
+interface:
+  display_name: "Sol Loop"
+  short_description: "Run an iterative review loop with your configured reviewer"
+  default_prompt: "Use $sol-loop to review my changes with my configured reviewer until approved."

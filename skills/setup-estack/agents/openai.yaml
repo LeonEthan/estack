@@ -1,0 +1,4 @@
+interface:
+  display_name: "Setup estack"
+  short_description: "Detect available backends/models and configure estack"
+  default_prompt: "Use $setup-estack to detect my available backends and configure ~/.config/estack/config.md."

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Babysit PR"
+  short_description: "Monitor a PR through CI, review bots, and base-branch updates"
+  default_prompt: "Use $babysit-pr to monitor this PR through CI and review findings."

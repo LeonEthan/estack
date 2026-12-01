@@ -8,21 +8,23 @@ description: Use when the user says "sol loop" or "review loop".
 ## Config override
 
 If `${ESTACK_CONFIG:-~/.config/estack/config.md}` exists, read it first. If it
-defines `reviewer`, use that model and effort instead of the default latest GPT
-Sol below:
+defines `reviewer`, use that model, backend, and effort instead of the default
+latest GPT Sol below:
 
-- Resolve `<provider> / latest <Family> / <effort>` (or `pin: <model-id>`) via
-  `orchestrator_capabilities` in T3 Code, mapping `<effort>` to the model's
-  actual option key (`effort`, `reasoningEffort`, `thought_level`, or
-  `thinking`) and clamping to the closest supported value at or below the
-  target. Outside T3 Code, set effort if supported; otherwise omit `on <effort>`
-  from the PR footer.
-- If `reviewer` is `inherit-parent`, run a single read-only native review
-  subagent on the parent chat model.
-- If the configured reviewer is unavailable, report the blocker and stop — never
-  silently substitute another model.
-- Delegated child tasks do not read this config file; the parent resolves the
-  model and passes it explicitly.
+- **In T3 Code** (when `reviewer` is not prefixed with a local CLI backend):
+  resolve via `orchestrator_capabilities`, map `<effort>` to the model's option
+  key (`effort`, `reasoningEffort`, `thought_level`, or `thinking`) clamped at
+  or below target, and start a fresh `delegate_task` each round. Delegated
+  children do not read `config.md`; pass the resolved target explicitly.
+- **Outside T3 Code** (or when `reviewer` uses `codex:`, `claude:`, `pi:`, or
+  `opencode:`): run `../setup-estack/scripts/estack-runner run --role reviewer --repo <abs-path> --prompt-file <file> --json`
+  (absolute path from the installed `setup-estack` skill) each round, sending
+  the full brief plus ledger since CLI runs are stateless.
+- If `reviewer` is `inherit-parent` (or `native:`), run a single read-only
+  native review subagent on the parent chat model.
+- If the configured reviewer is unavailable, report the blocker and stop. Never
+  silently substitute another model. Omit `on <effort>` from the PR footer if
+  the backend does not verify the applied effort.
 
 This is a workflow for making your code changes more correct before (or
 sometimes after) filing a pull request. tl;dr - use OpenAI's GPT Sol (or your
