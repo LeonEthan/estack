@@ -2,3 +2,6 @@
 __pycache__/
 *.py[cod]
 *.tmp
+.agents/
+.claude/
+skills-lock.json
